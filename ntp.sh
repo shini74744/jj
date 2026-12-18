@@ -7,7 +7,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.2.1"
+VERSION="1.3.0"
 SELF_PATH="/usr/local/sbin/time-sync-manager"
 SOURCE_URL="https://raw.githubusercontent.com/shini74744/jj/refs/heads/main/ntp.sh"
 CONFIG_FILE="/etc/time-sync-manager.conf"
@@ -15,6 +15,9 @@ SERVICE_FILE="/etc/systemd/system/time-sync-manager.service"
 TIMER_FILE="/etc/systemd/system/time-sync-manager.timer"
 LOG_TAG="time-sync-manager"
 DEFAULT_TIMEZONE="Asia/Hong_Kong"
+NTP_SERVERS=(ntp.ubuntu.com time.cloudflare.com time.google.com pool.ntp.org)
+NTP_CONFIG="/etc/systemd/timesyncd.conf.d/80-time-sync-manager.conf"
+NTP_RUNTIME_DIR="/run/systemd/timesyncd.conf.d"
 NTP_WAIT_SECONDS=45
 MAX_HTTPS_SOURCE_SPREAD=5
 
@@ -86,54 +89,126 @@ install_dependencies() {
     fi
 
     info "缺少组件：${missing[*]}"
-    apt-get update
+    apt-get update || return 1
     apt-get install -y "${missing[@]}"
 }
 
-ntp_synced() {
-    [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" == "yes" ]]
+# Keep names in /etc so DNS rotation still works after a reboot. Append to
+# existing NTP= entries, never reset an administrator's list or FallbackNTP=.
+ntp_config() {
+    printf '%s\n' '# Managed by time-sync-manager' '[Time]' "NTP=${NTP_SERVERS[*]}"
 }
 
-ntp_udp_reachable() {
-    python3 - <<'PY'
-import socket, time
+install_ntp_config() {
+    local tmp
+    if [[ -e "$NTP_CONFIG" || -L "$NTP_CONFIG" ]]; then
+        if [[ ! -L "$NTP_CONFIG" && -f "$NTP_CONFIG" ]] && cmp -s "$NTP_CONFIG" <(ntp_config); then
+            return 0
+        fi
+        err "已有同名 NTP 配置且内容不同，已保留：$NTP_CONFIG"
+        return 1
+    fi
+    mkdir -p "${NTP_CONFIG%/*}" || return 1
+    tmp=$(mktemp "${NTP_CONFIG}.XXXXXX") || return 1
+    if ! ntp_config >"$tmp" || ! chmod 0644 "$tmp" || ! mv -T "$tmp" "$NTP_CONFIG"; then
+        rm -f "$tmp"
+        return 1
+    fi
+}
 
-hosts = (
-    "ntp.ubuntu.com",
-    "time.cloudflare.com",
-    "time.google.com",
-    "pool.ntp.org",
-)
-packet = b"\x1b" + 47 * b"\0"
-deadline = time.monotonic() + 12
+ntp_synced() {
+    # NTPSynchronized can stay true after a restart. Also require a packet
+    # received by this instance of timesyncd.
+    local message
+    [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == yes ]] || return 1
+    message=$(timedatectl show-timesync -p NTPMessage --value 2>/dev/null) || return 1
+    [[ "$message" =~ PacketCount=[1-9] ]]
+}
 
-for host in hosts:
-    if time.monotonic() >= deadline:
-        break
+probe_ntp_servers() {
+    # Query each provider concurrently. The active address may no longer be
+    # in a rotating DNS answer. Test it too, without sending duplicate probes.
+    python3 - "$@" <<'PY'
+import os
+import queue
+import socket
+import sys
+import threading
+import time
+
+results = queue.Queue()
+seen = set()
+lock = threading.Lock()
+deadline = time.monotonic() + 10
+
+def probe(host):
     try:
         addresses = socket.getaddrinfo(host, 123, socket.AF_UNSPEC, socket.SOCK_DGRAM)
+        tried = {}
+        for family, kind, proto, _, addr in addresses:
+            if time.monotonic() >= deadline:
+                break
+            with lock:
+                if addr in seen or tried.get(family, 0) >= 2:
+                    continue
+                seen.add(addr)
+                tried[family] = tried.get(family, 0) + 1
+            try:
+                with socket.socket(family, kind, proto) as sock:
+                    sock.settimeout(1.5)
+                    sock.connect(addr)
+                    nonce = os.urandom(8)
+                    sock.send(b"\x23" + bytes(39) + nonce)
+                    reply = sock.recv(512)
+                # A connected UDP socket filters the peer. Check server mode,
+                # version, leap, stratum, echoed nonce and transmit timestamp.
+                if (len(reply) >= 48 and reply[0] & 7 == 4 and
+                        (reply[0] >> 3) & 7 in (3, 4) and reply[0] >> 6 != 3 and
+                        1 <= reply[1] <= 15 and reply[24:32] == nonce and
+                        reply[40:48] != bytes(8)):
+                    results.put(addr[0])
+                    return
+            except OSError:
+                continue
     except OSError:
-        continue
-    # One IPv4 and one IPv6 address per provider is sufficient for reachability.
-    tested_families = set()
-    for family, socktype, proto, _, address in addresses:
-        if family in tested_families or time.monotonic() >= deadline:
-            continue
-        tested_families.add(family)
-        sock = socket.socket(family, socket.SOCK_DGRAM)
-        sock.settimeout(min(1.5, max(0.1, deadline - time.monotonic())))
-        try:
-            sock.sendto(packet, address)
-            data, _ = sock.recvfrom(512)
-            if len(data) >= 48:
-                raise SystemExit(0)
-        except OSError:
-            pass
-        finally:
-            sock.close()
-raise SystemExit(1)
+        pass
+    finally:
+        results.put(None)
+
+hosts = list(dict.fromkeys(sys.argv[1:]))
+for name in hosts:
+    threading.Thread(target=probe, args=(name,), daemon=True).start()
+pending = len(hosts)
+usable = []
+while pending:
+    try:
+        result = results.get(timeout=max(0, deadline - time.monotonic()))
+    except queue.Empty:
+        break
+    if result is None:
+        pending -= 1
+    else:
+        usable.append(result)
+print(" ".join(usable))
 PY
 }
+
+# Prefer the actual endpoints that replied, even if a pool returns different
+# addresses on the next lookup. Only this start needs the extra drop-in.
+restart_with_ntp_servers() (
+    local tmp
+    mkdir -p "$NTP_RUNTIME_DIR" || return 1
+    tmp=$(mktemp "$NTP_RUNTIME_DIR/60-time-sync-manager.XXXXXX") || return 1
+    trap 'rm -f "$tmp" "$tmp.conf"' EXIT
+    printf '[Time]\nNTP=%s\n' "$1" >"$tmp" || return 1
+    if [[ ! -e "$NTP_CONFIG" ]]; then
+        # Standalone --sync should also keep DNS names available for failover.
+        printf 'NTP=%s\n' "${NTP_SERVERS[*]}" >>"$tmp" || return 1
+    fi
+    chmod 0644 "$tmp" || return 1
+    mv -T "$tmp" "$tmp.conf" || return 1
+    systemctl restart systemd-timesyncd
+)
 
 source_script_path() {
     local source_path temp_source
@@ -200,10 +275,11 @@ get_configured_timezone() {
 
 save_timezone() {
     local tz=$1 tmp
-    tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX")
-    chmod 0644 "$tmp"
-    printf 'TIMEZONE=%s\n' "$tz" >"$tmp"
-    mv -f "$tmp" "$CONFIG_FILE"
+    tmp=$(mktemp "${CONFIG_FILE}.tmp.XXXXXX") || return 1
+    if ! chmod 0644 "$tmp" || ! printf 'TIMEZONE=%s\n' "$tz" >"$tmp" || ! mv -f "$tmp" "$CONFIG_FILE"; then
+        rm -f "$tmp"
+        return 1
+    fi
 }
 
 # Resolve timezone query. Supported inputs:
@@ -411,14 +487,14 @@ choose_timezone() {
 }
 
 http_date_offset() {
-    local url=$1 header server_epoch start_ms end_ms midpoint_ms
+    local url=$1 headers header server_epoch start_ms end_ms midpoint_ms
     start_ms=$(date +%s%3N)
-    header=$(curl -fsSI --max-time 12 \
+    headers=$(curl -qfsSI --max-time 12 \
         -H 'Cache-Control: no-cache' \
-        -H 'User-Agent: time-sync-manager/1.2' \
-        "${url}?_ts=$(date +%s%N)" 2>/dev/null \
-        | tr -d '\r' | sed -n 's/^[Dd]ate:[[:space:]]*//p' | head -n1 || true)
+        -H "User-Agent: time-sync-manager/$VERSION" \
+        "${url}?_ts=$(date +%s%N)" 2>/dev/null) || return 1
     end_ms=$(date +%s%3N)
+    header=$(tr -d '\r' <<<"$headers" | sed -n 's/^date:[[:space:]]*//Ip' | tail -n1)
     [[ -n "$header" ]] || return 1
     server_epoch=$(date -u -d "$header" +%s 2>/dev/null) || return 1
     midpoint_ms=$(((start_ms + end_ms) / 2))
@@ -468,15 +544,14 @@ manual_coarse_time() {
         break
     done
 
-    timedatectl set-ntp false
+    timedatectl set-ntp false || return 1
     if ! date -s "$input" >/dev/null; then
         err "手动粗调失败，正在恢复 NTP"
         timedatectl set-ntp true || true
         systemctl restart systemd-timesyncd || true
         return 1
     fi
-    timedatectl set-ntp true || true
-    systemctl restart systemd-timesyncd || true
+    timedatectl set-ntp true || { systemctl restart systemd-timesyncd || true; return 1; }
     ok "已按 $timezone 粗调系统时间，正在重新尝试 HTTPS 精确校时"
     logger -t "$LOG_TAG" "Manual coarse time applied: timezone=$timezone input=$input"
 }
@@ -489,7 +564,7 @@ https_sync() {
         "https://www.microsoft.com/"
     )
     local -a offsets=()
-    local url source_offset target before after offset min_offset max_offset spread
+    local url source_offset before after offset min_offset max_offset spread
 
     info "NTP 未同步，尝试 HTTPS（TCP 443）备用校时……"
     for url in "${urls[@]}"; do
@@ -524,9 +599,6 @@ https_sync() {
     fi
 
     offset=${offsets[$(( ${#offsets[@]} / 2 ))]}
-    before=$(date +%s)
-    target=$((before + offset))
-
     if (( offset >= -1 && offset <= 1 )); then
         ok "HTTPS 时间与本机偏差仅 ${offset} 秒，无需调整系统时钟"
         logger -t "$LOG_TAG" "HTTPS check healthy: sources=${#offsets[@]} offset=${offset}s"
@@ -539,7 +611,7 @@ https_sync() {
     fi
 
     local sync_rc=0
-    if ! date -u -s "@$target" >/dev/null; then
+    if ! before=$(date +%s) || ! date -u -s "@$((before + offset))" >/dev/null; then
         err "设置系统时间失败"
         sync_rc=1
     fi
@@ -549,7 +621,7 @@ https_sync() {
         err "重新启用 NTP 失败，请检查 systemd-timesyncd"
         sync_rc=1
     fi
-    if ! systemctl restart systemd-timesyncd; then
+    if ! systemctl is-active --quiet systemd-timesyncd && ! systemctl restart systemd-timesyncd; then
         err "系统时间已通过 HTTPS 调整，但重启 systemd-timesyncd 失败"
         logger -t "$LOG_TAG" "HTTPS clock adjusted but timesyncd restart failed: offset=${offset}s"
         sync_rc=1
@@ -561,67 +633,66 @@ https_sync() {
     logger -t "$LOG_TAG" "HTTPS sync successful: sources=${#offsets[@]} offset=${offset}s now=${after}"
 }
 
-sync_now() {
+try_ntp() {
+    local current reachable waited=0
+    if ! systemctl is-enabled --quiet systemd-timesyncd || ! systemctl is-active --quiet systemd-timesyncd; then
+        if ! systemctl enable --now systemd-timesyncd >/dev/null; then
+            warn "无法启用 systemd-timesyncd"
+            return 1
+        fi
+    fi
+    current=$(timedatectl show-timesync -p ServerAddress --value 2>/dev/null || true)
+    info "正在探测 NTP 时间源：${NTP_SERVERS[*]}"
+    reachable=$(probe_ntp_servers "${NTP_SERVERS[@]}" ${current:+"$current"}) || return 1
+    if [[ -z "$reachable" ]]; then
+        warn "所有 NTP 时间源均未返回有效响应"
+        return 1
+    fi
+    info "可用 NTP 地址：$reachable"
+    if [[ -n "$current" && " $reachable " == *" $current "* ]] && ntp_synced; then
+        ok "当前 NTP 时间源 $current 可达且已同步"
+        return 0
+    fi
+    if ! restart_with_ntp_servers "$reachable"; then
+        warn "无法加载可用 NTP 地址或重启 systemd-timesyncd"
+        return 1
+    fi
+    info "等待 systemd-timesyncd 同步，最多 ${NTP_WAIT_SECONDS} 秒……"
+    while true; do
+        if ntp_synced; then
+            current=$(timedatectl show-timesync -p ServerAddress --value 2>/dev/null || true)
+            ok "NTP 同步成功，当前时间源：$current"
+            return 0
+        fi
+        (( waited < NTP_WAIT_SECONDS )) || break
+        sleep 3
+        waited=$((waited + 3))
+    done
+    warn "NTP 同步超时"
+    return 1
+}
+
+# A subshell releases the lock even when returning to the interactive menu.
+sync_now() (
     require_root
-    check_supported_system
+    check_supported_system || return 1
     local timezone
-    exec 9>/run/time-sync-manager.lock
+    exec 9>/run/time-sync-manager.lock || return 1
     if ! flock -n 9; then
         warn "已有另一个时间同步任务正在运行，本次退出"
         return 0
     fi
-    timezone=$(get_configured_timezone)
-
+    timezone=$(get_configured_timezone) || return 1
     info "当前配置时区：$timezone"
-    timedatectl set-timezone "$timezone"
-    local ntp_service_ready=true
-    if ! systemctl enable --now systemd-timesyncd >/dev/null; then
-        warn "systemd-timesyncd 无法启用，将直接尝试 HTTPS 备用校时"
-        ntp_service_ready=false
+    timedatectl set-timezone "$timezone" || return 1
+    if ! try_ntp; then
+        https_sync || return 1
     fi
-
-    if [[ "$ntp_service_ready" != true ]]; then
-        https_sync
-        timedatectl
-        return
-    fi
-
-    # 主动探测当前 NTP UDP 123 是否可用；只有探测可达时才信任
-    # timesyncd 的同步状态，避免“历史 yes”掩盖后续网络故障。
-    if ! ntp_udp_reachable; then
-        warn "检测到 NTP UDP 123 无响应，直接启用 HTTPS 备用校时"
-        https_sync
-        timedatectl
-        return
-    fi
-
-    if ntp_synced; then
-        ok "NTP UDP 123 可达且当前已同步，无需备用校时"
-        logger -t "$LOG_TAG" "NTP reachable and synchronized"
-        timedatectl
-        return 0
-    fi
-
-    systemctl restart systemd-timesyncd
-    info "NTP UDP 123 可达，等待 systemd-timesyncd 同步，最多 ${NTP_WAIT_SECONDS} 秒……"
-    local waited=0
-    while (( waited < NTP_WAIT_SECONDS )); do
-        if ntp_synced; then
-            ok "NTP（UDP 123）同步成功"
-            logger -t "$LOG_TAG" "NTP sync successful after ${waited}s"
-            timedatectl
-            return 0
-        fi
-        sleep 5
-        waited=$((waited + 5))
-    done
-
-    https_sync
     timedatectl
-}
+)
 
 write_units() {
-    cat >"$SERVICE_FILE" <<EOF_SERVICE
+    cat >"$SERVICE_FILE" <<EOF_SERVICE || return 1
 [Unit]
 Description=Time synchronization with NTP and HTTPS fallback
 Wants=network-online.target
@@ -651,13 +722,13 @@ EOF_TIMER
 
 install_manager() {
     require_root
-    check_supported_system
+    check_supported_system || return 1
 
     local timezone source_path query=${1:-}
     # Before apt/timezone/systemd mutations, resolve a durable source copy.
     source_path=$(source_script_path) || return 1
-    check_time_daemon_conflicts
-    install_dependencies
+    check_time_daemon_conflicts || return 1
+    install_dependencies || return 1
 
     if [[ -n "$query" ]]; then
         choose_timezone "$query" || return 1
@@ -666,27 +737,28 @@ install_manager() {
     fi
     timezone="$CHOSEN_TIMEZONE"
 
-    save_timezone "$timezone"
-    timedatectl set-timezone "$timezone"
+    install_ntp_config || return 1
+    save_timezone "$timezone" || return 1
+    timedatectl set-timezone "$timezone" || return 1
 
     info "安装管理脚本和 systemd 定时任务……"
     if [[ "$source_path" != "$SELF_PATH" ]]; then
-        install -m 0755 "$source_path" "$SELF_PATH"
+        install -m 0755 "$source_path" "$SELF_PATH" || return 1
     else
-        chmod 0755 "$SELF_PATH"
+        chmod 0755 "$SELF_PATH" || return 1
     fi
     if [[ "$source_path" == /tmp/time-sync-manager.download.* && "$source_path" != "${BASH_SOURCE[0]}" ]]; then
         rm -f "$source_path"
     fi
-    write_units
-    systemctl daemon-reload
-    systemctl enable --now time-sync-manager.timer
-    systemctl enable --now systemd-timesyncd
+    write_units || return 1
+    systemctl daemon-reload || return 1
+    systemctl try-restart systemd-timesyncd || warn "重新加载 NTP 配置失败，将在同步时重试"
+    systemctl enable --now time-sync-manager.timer || return 1
 
     ok "安装完成：时区 $timezone；开机同步；此后每 4 小时同步一次"
     systemctl list-timers time-sync-manager.timer --all --no-pager || true
     info "立即执行第一次同步……"
-    systemctl start time-sync-manager.service
+    systemctl start time-sync-manager.service || return 1
     show_status
 }
 
@@ -704,8 +776,8 @@ change_timezone() {
         while ! choose_timezone; do :; done
     fi
     timezone="$CHOSEN_TIMEZONE"
-    save_timezone "$timezone"
-    timedatectl set-timezone "$timezone"
+    save_timezone "$timezone" || return 1
+    timedatectl set-timezone "$timezone" || return 1
     ok "时区已改为：$timezone"
     timedatectl
 }
@@ -714,6 +786,8 @@ show_status() {
     printf '\n%b\n' "${C_CYAN}===== 时间与同步状态 =====${C_RESET}"
     printf '脚本配置时区：%s\n' "$(get_configured_timezone)"
     timedatectl 2>/dev/null || true
+    printf '内置 NTP 时间源：%s\n' "${NTP_SERVERS[*]}"
+    timedatectl show-timesync -p SystemNTPServers -p ServerName -p ServerAddress 2>/dev/null || true
 
     printf '\n%b\n' "${C_CYAN}===== 服务状态 =====${C_RESET}"
     printf 'systemd-timesyncd：%s / %s\n' \
@@ -748,6 +822,12 @@ uninstall_manager() {
     fi
     systemctl disable --now time-sync-manager.timer 2>/dev/null || true
     systemctl stop time-sync-manager.service 2>/dev/null || true
+    if [[ -f "$NTP_CONFIG" && ! -L "$NTP_CONFIG" ]] && cmp -s "$NTP_CONFIG" <(ntp_config); then
+        rm -f "$NTP_CONFIG" || return 1
+        systemctl try-restart systemd-timesyncd || warn "请检查 systemd-timesyncd 服务状态"
+    elif [[ -e "$NTP_CONFIG" || -L "$NTP_CONFIG" ]]; then
+        warn "同名配置已修改，保留文件：$NTP_CONFIG"
+    fi
     rm -f "$SERVICE_FILE" "$TIMER_FILE" "$SELF_PATH" "$CONFIG_FILE"
     systemctl daemon-reload
     systemctl reset-failed time-sync-manager.service 2>/dev/null || true
@@ -779,7 +859,7 @@ menu() {
         clear 2>/dev/null || true
         printf '%b\n' "${C_CYAN}========================================${C_RESET}"
         printf '%b\n' "${C_CYAN} 时间同步管理器 v${VERSION}（Ubuntu/Debian）${C_RESET}"
-        printf '%b\n' "${C_CYAN} NTP优先 / HTTPS备用 / 每4小时${C_RESET}"
+        printf '%b\n' "${C_CYAN} 多源NTP优先 / HTTPS备用 / 每4小时${C_RESET}"
         printf '%b\n' "${C_CYAN}========================================${C_RESET}"
         echo "1. 安装或更新时间同步"
         echo "2. 立即同步一次"
