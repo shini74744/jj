@@ -7,7 +7,7 @@
 
 set -Eeuo pipefail
 
-VERSION="1.3.0"
+VERSION="1.3.1"
 SELF_PATH="/usr/local/sbin/time-sync-manager"
 SOURCE_URL="https://raw.githubusercontent.com/shini74744/jj/refs/heads/main/ntp.sh"
 CONFIG_FILE="/etc/time-sync-manager.conf"
@@ -18,7 +18,9 @@ DEFAULT_TIMEZONE="Asia/Hong_Kong"
 NTP_SERVERS=(ntp.ubuntu.com time.cloudflare.com time.google.com pool.ntp.org)
 NTP_CONFIG="/etc/systemd/timesyncd.conf.d/80-time-sync-manager.conf"
 NTP_RUNTIME_DIR="/run/systemd/timesyncd.conf.d"
+TIMESYNCD_CLOCK="/var/lib/systemd/timesync/clock"
 NTP_WAIT_SECONDS=45
+HTTPS_SAMPLE_SECONDS=2
 MAX_HTTPS_SOURCE_SPREAD=5
 
 C_GREEN='\033[0;32m'
@@ -116,13 +118,52 @@ install_ntp_config() {
     fi
 }
 
+# /proc/uptime reports Linux boot time elapsed in hundredths of a second.
+# A wall-clock correction must not extend or shorten the wait budget.
+uptime_cs() {
+    local up
+    read -r up _ </proc/uptime || return 1
+    [[ $up =~ ^[0-9]+\.[0-9]{2}$ ]] || return 1
+    printf '%d\n' "$((10#${up/./}))"
+}
+
+# The same deadline covers both D-Bus calls, including a stalled client.
+query_before() {
+    local deadline=$1 now left limit
+    shift
+    now=$(uptime_cs) || return 1
+    left=$((deadline - now))
+    (( left > 0 )) || return 1
+    printf -v limit '%d.%02d' "$((left / 100))" "$((left % 100))"
+    LC_ALL=C timeout -s KILL "$limit" timedatectl "$@" 2>/dev/null
+}
+
 ntp_synced() {
-    # NTPSynchronized can stay true after a restart. Also require a packet
-    # received by this instance of timesyncd.
-    local message
-    [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null)" == yes ]] || return 1
-    message=$(timedatectl show-timesync -p NTPMessage --value 2>/dev/null) || return 1
+    # The kernel flag alone can outlive a restart of timesyncd.
+    local deadline=$1 message synced
+    synced=$(query_before "$deadline" show -p NTPSynchronized --value) || return 1
+    [[ "$synced" == yes ]] || return 1
+    message=$(query_before "$deadline" show-timesync -p NTPMessage --value) || return 1
     [[ "$message" =~ PacketCount=[1-9] ]]
+}
+
+wait_for_ntp() {
+    local now deadline left pause
+    now=$(uptime_cs) || return 1
+    deadline=$((now + NTP_WAIT_SECONDS * 100))
+    while (( now < deadline )); do
+        if ntp_synced "$deadline"; then
+            return 0
+        fi
+        now=$(uptime_cs) || return 1
+        left=$((deadline - now))
+        (( left > 0 )) || break
+        if (( left > 300 )); then left=300; fi
+        printf -v pause '%d.%02d' "$((left / 100))" "$((left % 100))"
+        LC_ALL=C sleep "$pause" || return 1
+        now=$(uptime_cs) || return 1
+    done
+    return 1
 }
 
 probe_ntp_servers() {
@@ -487,20 +528,43 @@ choose_timezone() {
 }
 
 http_date_offset() {
-    local url=$1 headers header server_epoch start_ms end_ms midpoint_ms
-    start_ms=$(date +%s%3N)
-    headers=$(curl -qfsSI --max-time 12 \
+    local url=$1 headers header server_epoch start_ms end_ms midpoint_ms rc
+    start_ms=$(date +%s%3N) || return 1
+    headers=$(curl -qfsSI --max-time "$HTTPS_SAMPLE_SECONDS" \
         -H 'Cache-Control: no-cache' \
         -H "User-Agent: time-sync-manager/$VERSION" \
-        "${url}?_ts=$(date +%s%N)" 2>/dev/null) || return 1
-    end_ms=$(date +%s%3N)
+        "${url}?_ts=$(date +%s%N)" 2>/dev/null) || {
+        rc=$?
+        if (( rc == 28 )); then return 2; fi
+        return 1
+    }
+    end_ms=$(date +%s%3N) || return 1
+    # Date may be stamped near either end of the request. A long shared
+    # delay can bias all three midpoints equally and pass the spread test.
+    # Check elapsed wall time as well as curl's own transfer timeout.
+    if (( end_ms < start_ms || end_ms - start_ms >= HTTPS_SAMPLE_SECONDS * 1000 )); then
+        return 2
+    fi
     header=$(tr -d '\r' <<<"$headers" | sed -n 's/^date:[[:space:]]*//Ip' | tail -n1)
     [[ -n "$header" ]] || return 1
     server_epoch=$(date -u -d "$header" +%s 2>/dev/null) || return 1
     midpoint_ms=$(((start_ms + end_ms) / 2))
-    # HTTP Date has one-second precision. Compare it with the local midpoint
-    # of the request to compensate roughly half of the network round trip.
     printf '%s\n' "$((server_epoch - midpoint_ms / 1000))"
+}
+
+# timesyncd can advance the system clock to this file's mtime on startup.
+# After a successful backwards step, only lower a timestamp still in the
+# future. Never create the state file or follow a link.
+align_saved_clock() {
+    local saved now
+    [[ ! -L "$TIMESYNCD_CLOCK" ]] || return 1
+    [[ -e "$TIMESYNCD_CLOCK" ]] || return 0
+    [[ -f "$TIMESYNCD_CLOCK" ]] || return 1
+    saved=$(stat -c %Y -- "$TIMESYNCD_CLOCK") || return 1
+    now=$(date +%s) || return 1
+    if (( saved > now )); then
+        touch -h -c -m -- "$TIMESYNCD_CLOCK" || return 1
+    fi
 }
 
 manual_coarse_time() {
@@ -545,7 +609,7 @@ manual_coarse_time() {
     done
 
     timedatectl set-ntp false || return 1
-    if ! date -s "$input" >/dev/null; then
+    if ! date -s "$input" >/dev/null || ! align_saved_clock; then
         err "手动粗调失败，正在恢复 NTP"
         timedatectl set-ntp true || true
         systemctl restart systemd-timesyncd || true
@@ -564,13 +628,16 @@ https_sync() {
         "https://www.microsoft.com/"
     )
     local -a offsets=()
-    local url source_offset before after offset min_offset max_offset spread
+    local url source_offset before after offset min_offset max_offset spread slow=0
 
     info "NTP 未同步，尝试 HTTPS（TCP 443）备用校时……"
     for url in "${urls[@]}"; do
         if source_offset=$(http_date_offset "$url"); then
             offsets+=("$source_offset")
             info "已取得时间源：$url（偏差 ${source_offset} 秒）"
+        elif (( $? == 2 )); then
+            slow=$((slow + 1))
+            warn "采样超时或时钟跳变，忽略时间源：$url"
         else
             warn "时间源不可用：$url"
         fi
@@ -578,8 +645,12 @@ https_sync() {
 
     if (( ${#offsets[@]} < 2 )); then
         err "HTTPS 校时失败：可用时间源少于 2 个"
-        err "可能是系统日期偏差过大，导致 TLS 证书验证失败；本脚本不会使用不安全的 curl -k"
         logger -t "$LOG_TAG" "HTTPS sync failed: fewer than 2 sources"
+        if (( slow > 0 )); then
+            err "合格样本不足，保持系统时间不变。请检查网络后重新同步"
+            return 1
+        fi
+        err "可能是系统日期偏差过大，导致 TLS 证书验证失败；本脚本不会使用不安全的 curl -k"
 
         if [[ "$allow_prompt" == true ]] && manual_coarse_time; then
             https_sync false
@@ -610,9 +681,13 @@ https_sync() {
         return 1
     fi
 
-    local sync_rc=0
-    if ! before=$(date +%s) || ! date -u -s "@$((before + offset))" >/dev/null; then
+    local sync_rc=0 started finished error
+    if ! started=$(uptime_cs) || ! before=$(date +%s) ||
+       ! date -u -s "@$((before + offset))" >/dev/null; then
         err "设置系统时间失败"
+        sync_rc=1
+    elif (( offset < 0 )) && ! align_saved_clock; then
+        err "无法更新 timesyncd 的时间记录"
         sync_rc=1
     fi
 
@@ -628,20 +703,28 @@ https_sync() {
     fi
     (( sync_rc == 0 )) || return 1
 
-    after=$(date +%s)
+    # Verify the actual step after NTP has resumed, excluding elapsed time.
+    after=$(date +%s) || return 1
+    finished=$(uptime_cs) || return 1
+    error=$((after - before - (finished - started) / 100 - offset))
+    if (( error < -1 || error > 1 )); then
+        err "恢复 NTP 后时钟变化与预期不符（相差 ${error} 秒），请检查同步日志"
+        return 1
+    fi
     ok "HTTPS 校时成功，修正偏差：${offset} 秒"
     logger -t "$LOG_TAG" "HTTPS sync successful: sources=${#offsets[@]} offset=${offset}s now=${after}"
 }
 
 try_ntp() {
-    local current reachable waited=0
+    local current reachable now
     if ! systemctl is-enabled --quiet systemd-timesyncd || ! systemctl is-active --quiet systemd-timesyncd; then
         if ! systemctl enable --now systemd-timesyncd >/dev/null; then
             warn "无法启用 systemd-timesyncd"
             return 1
         fi
     fi
-    current=$(timedatectl show-timesync -p ServerAddress --value 2>/dev/null || true)
+    now=$(uptime_cs) || return 1
+    current=$(query_before "$((now + 500))" show-timesync -p ServerAddress --value || true)
     info "正在探测 NTP 时间源：${NTP_SERVERS[*]}"
     reachable=$(probe_ntp_servers "${NTP_SERVERS[@]}" ${current:+"$current"}) || return 1
     if [[ -z "$reachable" ]]; then
@@ -649,7 +732,8 @@ try_ntp() {
         return 1
     fi
     info "可用 NTP 地址：$reachable"
-    if [[ -n "$current" && " $reachable " == *" $current "* ]] && ntp_synced; then
+    now=$(uptime_cs) || return 1
+    if [[ -n "$current" && " $reachable " == *" $current "* ]] && ntp_synced "$((now + 500))"; then
         ok "当前 NTP 时间源 $current 可达且已同步"
         return 0
     fi
@@ -658,16 +742,12 @@ try_ntp() {
         return 1
     fi
     info "等待 systemd-timesyncd 同步，最多 ${NTP_WAIT_SECONDS} 秒……"
-    while true; do
-        if ntp_synced; then
-            current=$(timedatectl show-timesync -p ServerAddress --value 2>/dev/null || true)
-            ok "NTP 同步成功，当前时间源：$current"
-            return 0
-        fi
-        (( waited < NTP_WAIT_SECONDS )) || break
-        sleep 3
-        waited=$((waited + 3))
-    done
+    if wait_for_ntp; then
+        now=$(uptime_cs) || return 1
+        current=$(query_before "$((now + 500))" show-timesync -p ServerAddress --value || true)
+        ok "NTP 同步成功，当前时间源：${current:-未知}"
+        return 0
+    fi
     warn "NTP 同步超时"
     return 1
 }

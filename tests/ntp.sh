@@ -11,12 +11,30 @@ trap 'echo "FAIL at line $LINENO: $BASH_COMMAND" >&2' ERR
 NTP_CONFIG=$work/etc/80-time-sync-manager.conf
 NTP_RUNTIME_DIR=$work/run
 CONFIG_FILE=$work/timezone
-NTP_WAIT_SECONDS=0
+TIMESYNCD_CLOCK=$work/timesync-clock
+NTP_WAIT_SECONDS=1
 calls=$work/calls
 : >"$calls"
 
 fail() { echo "FAIL: $*" >&2; exit 1; }
 reject() { if "$@" >"$work/rejected" 2>&1; then fail "unexpected success: $*"; fi; }
+
+# A future saved timestamp must not undo a backward correction on restart.
+align_saved_clock
+[[ ! -e $TIMESYNCD_CLOCK ]]
+printf 'state\n' >"$TIMESYNCD_CLOCK"
+touch -m -d '@1000' "$TIMESYNCD_CLOCK"
+align_saved_clock
+[[ $(stat -c %Y "$TIMESYNCD_CLOCK") = 1000 ]]
+touch -m -d '+1 hour' "$TIMESYNCD_CLOCK"
+align_saved_clock
+[[ $(stat -c %Y "$TIMESYNCD_CLOCK") -le $(date +%s) ]]
+grep -Fxq state "$TIMESYNCD_CLOCK"
+mv "$TIMESYNCD_CLOCK" "$work/saved"
+ln -s "$work/saved" "$TIMESYNCD_CLOCK"
+reject align_saved_clock
+rm "$TIMESYNCD_CLOCK"
+echo 'PASS timesyncd timestamp after backstep, missing file, older file and symlink'
 
 install_ntp_config
 grep -Fxq 'NTP=ntp.ubuntu.com time.cloudflare.com time.google.com pool.ntp.org' "$NTP_CONFIG"
@@ -78,10 +96,44 @@ exec(sys.stdin.read())
 )
 echo 'PASS DNS, address rotation, IPv4/IPv6, duplicate and invalid replies'
 
+# Exercise the actual deadline, including both slow and stuck D-Bus calls.
+# Use a test executable so GNU timeout supervises a real child process.
+(
+    mkdir "$work/bin"
+    cat >"$work/bin/timedatectl" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >>"$POLL_LOG"
+case "$POLL_CASE:$3" in
+    ready:NTPSynchronized) echo yes ;;
+    ready:NTPMessage) echo 'PacketCount=1' ;;
+    stalled:NTPSynchronized) exec sleep 10 ;;
+    second:NTPSynchronized) sleep 0.6; echo yes ;;
+    second:NTPMessage) exec sleep 10 ;;
+    slow:NTPSynchronized) sleep 0.5; echo no ;;
+    *) exit 1 ;;
+esac
+STUB
+    chmod 0755 "$work/bin/timedatectl"
+    export PATH="$work/bin:$PATH" POLL_LOG="$work/polls" POLL_CASE=ready
+    NTP_WAIT_SECONDS=1
+    wait_for_ntp
+    for POLL_CASE in stalled second slow; do
+        : >"$POLL_LOG"
+        start=$(uptime_cs)
+        reject wait_for_ntp
+        elapsed=$(( $(uptime_cs) - start ))
+        (( elapsed >= 95 && elapsed < 145 )) || fail "$POLL_CASE elapsed ${elapsed}cs"
+        grep -q NTPSynchronized "$POLL_LOG"
+        if [[ $POLL_CASE == second ]]; then grep -q NTPMessage "$POLL_LOG"; fi
+    done
+)
+echo 'PASS NTP deadline includes status queries, hung clients and sleep'
+
 logger() { :; }
+query_before() { shift; timedatectl "$@"; }
 timedatectl() {
     case "$*" in
-        "show -p NTPSynchronized --value") echo "$synced" ;;
+        "show -p NTPSynchronized --value") echo "$mock_synced" ;;
         "show-timesync -p ServerAddress --value") cat "$work/active" ;;
         "show-timesync -p NTPMessage --value") echo "{ PacketCount=$packets, Ignored=no }" ;;
         "set-ntp "*) echo "$*" >>"$calls" ;;
@@ -108,7 +160,7 @@ probe_ntp_servers() {
     [[ "$*" = "${NTP_SERVERS[*]} $(cat "$work/active")" ]] || return 1
     echo "$mock_reply"
 }
-mock_ip=192.0.2.1 synced=yes packets=1 scenario=normal
+mock_ip=192.0.2.1 mock_synced=yes packets=1 scenario=normal
 echo "$mock_ip" >"$work/active"
 mock_reply="192.0.2.2 $mock_ip"
 try_ntp
@@ -148,6 +200,45 @@ echo 'PASS healthy daemon, failover, stale sync flag, restart failure, no NTP'
 )
 echo 'PASS HTTPS header parsing and failed transfers'
 
+# The three peers have the same clock as the client. A shared delay of
+# six seconds must never translate to a three-second clock step.
+(
+    curl() {
+        [[ $2 = --max-time && $3 = 2 ]] || return 1
+        printf 'HTTP/1.1 200 OK\r\nDate: Thu, 01 Jan 1970 00:16:46 GMT\r\n\r\n'
+        if [[ $transfer = timeout ]]; then return 28; fi
+    }
+    date() {
+        case "$1" in
+            +%s%3N) read -r instant <"$work/clock"; echo "$instant"
+                    echo "$((instant + delay))" >"$work/clock" ;;
+            +%s%N) echo 1000000000000 ;;
+            -u) if [[ $2 = -d ]]; then command date "$@"; else echo step >>"$calls"; return 1; fi ;;
+            *) return 1 ;;
+        esac
+    }
+    # Called indirectly by https_sync if the slow-sample check regresses.
+    # shellcheck disable=SC2317
+    manual_coarse_time() { echo prompt >>"$calls"; return 1; }
+    transfer=ok
+    delay=1999
+    echo 1000000 >"$work/clock"
+    [[ $(http_date_offset https://example.invalid) = 6 ]]
+    for delay in 2000 6000 -1; do
+        echo 1000000 >"$work/clock"
+        : >"$calls"
+        reject https_sync
+        [[ ! -s $calls ]]
+        grep -q '合格样本不足' "$work/rejected"
+    done
+    delay=10
+    transfer=timeout
+    reject https_sync
+    [[ ! -s $calls ]]
+    grep -q '合格样本不足' "$work/rejected"
+)
+echo 'PASS HTTPS latency cutoff, time reversal and timeout without clock writes'
+
 http_date_offset() {
     case "$1" in
         *cloudflare*) value=$cf ;;
@@ -160,11 +251,15 @@ http_date_offset() {
 }
 date() {
     case "$*" in
-        "+%s") echo 1000 ;;
-        "-u -s "*) echo "$*" >>"$calls"; [[ $scenario != date-failed ]] ;;
+        "+%s") echo "$mock_epoch" ;;
+        "-u -s "*)
+            echo "$*" >>"$calls"
+            [[ $scenario != date-failed ]] || return 1
+            if [[ $scenario != undone ]]; then mock_epoch=${3#@}; fi ;;
         *) return 1 ;;
     esac
 }
+mock_epoch=1000
 : >"$calls"
 cf=0 google=missing ms=missing
 reject https_sync false
@@ -176,9 +271,14 @@ https_sync false
 cf=5 google=2 ms=0
 https_sync false
 grep -Fxq -- '-u -s @1002' "$calls"
+mock_epoch=1000
 cf=-4 google=-2 ms=-3
 https_sync false
 grep -Fxq -- '-u -s @997' "$calls"
+: >"$calls"
+scenario=undone
+reject https_sync false
+grep -q '恢复 NTP 后时钟变化与预期不符' "$work/rejected"
 : >"$calls"
 scenario=date-failed
 reject https_sync false
